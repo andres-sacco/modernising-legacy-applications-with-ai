@@ -5,6 +5,7 @@
 
 BASE_URL="${1:-http://localhost:8080/api/flights}"
 MICROCKS_URL="${MICROCKS_URL:-http://localhost:8585}"
+CATALOG_URL="${CATALOG_URL:-http://localhost:8081/api/catalog}"
 API_KEY="${PRICING_API_KEY:-twa-pricing-local-key}"
 
 failures=0
@@ -61,10 +62,32 @@ check "commercial policies without API key" 401 "$BASE_URL/pricing/commercial-po
 check "commercial policies" 200 -H "X-Api-Key: $API_KEY" "$BASE_URL/pricing/commercial-policies"
 check "unknown commercial policy" 404 -H "X-Api-Key: $API_KEY" "$BASE_URL/pricing/commercial-policies/999999"
 
+echo "Catalog service: $CATALOG_URL"
+check "catalog health" 200 "$CATALOG_URL/actuator/health"
+check "city" 200 "$CATALOG_URL/cities/BUE"
+if [ "$(json "d['timeZone']")" != "America/Argentina/Buenos_Aires" ]; then
+  echo "  FAIL  the city BUE does not have its time zone"
+  failures=$((failures + 1))
+fi
+check "unknown city" 404 "$CATALOG_URL/cities/XXX"
+check "several cities" 200 "$CATALOG_URL/cities?codes=BUE,mia,XXX"
+if [ "$(json "','.join(c['code'] for c in d)")" != "BUE,MIA" ]; then
+  echo "  FAIL  several cities: expected BUE,MIA, got $(head -c 300 "$body_file")"
+  failures=$((failures + 1))
+fi
+check "several cities without codes" 400 "$CATALOG_URL/cities"
+
 echo "Providers (Microcks): $MICROCKS_URL"
 for provider in alpha beta gamma; do
   check "provider $provider" 200 "$MICROCKS_URL/rest/provider-$provider/1.0/itineraries?origin=BUE&destination=MIA&departureDate=$DEPARTURE&returnDate=$RETURN&adults=1"
 done
+check "mock of the catalog: city" 200 "$MICROCKS_URL/rest/twa-flights-catalog/1.0/cities/BUE"
+check "mock of the catalog: unknown city" 404 "$MICROCKS_URL/rest/twa-flights-catalog/1.0/cities/XXX"
+check "mock of the catalog: one code" 200 "$MICROCKS_URL/rest/twa-flights-catalog/1.0/cities?codes=MIA"
+if [ "$(json "','.join(c['code'] for c in d)")" != "MIA" ]; then
+  echo "  FAIL  mock of the catalog: expected MIA, got $(head -c 300 "$body_file")"
+  failures=$((failures + 1))
+fi
 
 if [ "$failures" -gt 0 ]; then
   echo "$failures check(s) failed"

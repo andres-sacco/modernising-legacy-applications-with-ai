@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
-"""Generate the OpenAPI contracts of the providers that Microcks uses as mocks.
+"""Generate the OpenAPI contracts that Microcks uses as mocks.
 
-Each provider has its own format of response. Run it from the root of the project:
+Each provider has its own format of response. The contract of the catalog service (twa-flights-catalog) is generated
+from the seed data of the catalog (the Flyway migrations of the monolith): its examples are the JSON that the service
+returns for each city, and the tests of the service and of the client of the monolith check that JSON. Run it from the
+root of the project:
     python3 microcks/generate-contracts.py
 """
 import json
+import re
 from pathlib import Path
 
 OUTPUT = Path(__file__).parent
+MIGRATIONS = OUTPUT.parent / "twa-flights-monolith" / "src" / "main" / "resources" / "db" / "migration"
+CATALOG_MIGRATIONS = ["V1.1__insert_catalog_rows.sql", "V1.5__insert_more_cities.sql"]
 ITINERARIES_BY_EXAMPLE = 5
 ITINERARIES_WITH_STOP = 2  # the last ones of each example
 CABINS = ["economy", "premium-economy", "business"]
@@ -263,8 +269,151 @@ PROVIDERS = [
      gamma_response, GAMMA_SCHEMA),
 ]
 
+# ---------------------------------------------------------------------------------------------------------------------
+# Catalog service (twa-flights-catalog)
+# ---------------------------------------------------------------------------------------------------------------------
+
+def catalog_cities():
+    """The cities of the seed data with their country and continent, in the JSON of the service, ordered by code."""
+    text = r"'((?:[^']|'')*)'"
+
+    def unquote(value):
+        return value.replace("''", "'")
+
+    continents, countries, cities, country_ids_by_code = {}, {}, [], {}
+    for migration in CATALOG_MIGRATIONS:
+        for line in (MIGRATIONS / migration).read_text().splitlines():
+            if line.startswith("INSERT INTO `continent`"):
+                for continent_id, code, name in re.findall(r"\((\d+),\s*%s,\s*%s\)" % (text, text), line):
+                    continents[continent_id] = {"code": unquote(code), "name": unquote(name)}
+            elif line.startswith("INSERT INTO `country`"):
+                for country_id, code, name, continent_id in re.findall(
+                        r"\((\d+),\s*%s,\s*%s,\s*(\d+)\)" % (text, text), line):
+                    countries[country_id] = (unquote(code), unquote(name), continent_id)
+                    country_ids_by_code[unquote(code)] = country_id
+            elif line.startswith("INSERT INTO `city`") and "SELECT" in line:
+                # INSERT ... SELECT <id>, '<code>', '<name>', '<zone>', `id` FROM `country` WHERE `code` = '<country>'
+                quoted = [unquote(value) for value in re.findall(text, line.split("SELECT", 1)[1])]
+                cities.append((quoted[0], quoted[1], quoted[2], country_ids_by_code[quoted[3]]))
+            elif line.startswith("INSERT INTO `city`"):
+                # INSERT ... VALUES ('<id>', '<code>', '<name>', '<zone>', '<country id>')
+                quoted = [unquote(value) for value in re.findall(text, line.split("VALUES", 1)[1])]
+                cities.append((quoted[1], quoted[2], quoted[3], quoted[4]))
+
+    result = []
+    for code, name, zone, country_id in cities:
+        country_code, country_name, continent_id = countries[country_id]
+        result.append({"code": code, "name": name, "timeZone": zone, "country": {
+            "code": country_code, "name": country_name, "continent": continents[continent_id]}})
+    return sorted(result, key=lambda city: city["code"])
+
+
+CONTINENT_SCHEMA = {"type": "object", "required": ["code", "name"], "properties": {
+    "code": {"type": "string"}, "name": {"type": "string"}}}
+COUNTRY_SCHEMA = {"type": "object", "required": ["code", "name", "continent"], "properties": {
+    "code": {"type": "string"}, "name": {"type": "string"}, "continent": {"$ref": "#/components/schemas/Continent"}}}
+CITY_SCHEMA = {"type": "object", "required": ["code", "name", "timeZone", "country"], "properties": {
+    "code": {"type": "string"}, "name": {"type": "string"},
+    "timeZone": {"type": "string", "description": "IANA id of the time zone, never an offset"},
+    "country": {"$ref": "#/components/schemas/Country"}}}
+ERROR_SCHEMA = {"type": "object", "properties": {
+    "code": {"type": "integer"}, "shortDescription": {"type": "string"},
+    "reasons": {"type": "array", "items": {"type": "string"}}}}
+CITY_REF = {"$ref": "#/components/schemas/City"}
+ERROR_REF = {"$ref": "#/components/schemas/Error"}
+# How the client of the monolith (CatalogClient) calls the service: the operations are GET, so they are safe to retry
+RETRY_POLICY = {"timeouts": "connection and reading of catalog.remote (500 ms each by default)",
+                "maxAttempts": 2, "backoffMillis": 100, "retryOn": ["I/O error or timeout", 502, 503, 504],
+                "doNotRetryOn": ["4xx", 500, "invalid body"]}
+UNKNOWN = "unknown"
+
+
+def fallback(dispatcher, rules):
+    return {"dispatcher": "FALLBACK", "dispatcherRules": json.dumps(
+        {"dispatcher": dispatcher, "dispatcherRules": rules, "fallback": UNKNOWN})}
+
+
+def codes_dispatcher(cities):
+    """Microcks does not compute the criteria of a query parameter inside FALLBACK: the script chooses the example."""
+    return "\n".join([
+        "def code = (mockRequest.getRequest().getParameter(\"codes\") ?: \"\").toUpperCase()",
+        "def known = [%s]" % ", ".join("'%s'" % city["code"] for city in cities),
+        "return known.contains(code) ? code : \"%s\"" % UNKNOWN,
+        ""])
+
+
+def catalog_contract(cities):
+    def json_content(schema, examples):
+        return {"application/json": {"schema": schema, "examples": examples}}
+
+    def error(description):
+        # Without examples: Microcks only mocks the 200 and the 404, the tests of the service check these answers
+        return {"description": description, "content": {"application/json": {"schema": ERROR_REF}}}
+
+    code_examples = {city["code"]: {"value": city["code"]} for city in cities}
+    code_examples[UNKNOWN] = {"value": "XXX"}
+    not_found = {"code": 40401, "shortDescription": "The city does not exist", "reasons": ["XXX"]}
+
+    return {
+        "openapi": "3.0.3",
+        "info": {"title": "twa-flights-catalog", "version": "1.0",
+                 "description": "Catalog of cities extracted from the monolith. Generated from the seed data of the "
+                                "catalog by microcks/generate-contracts.py. The mock of GET /cities answers one code "
+                                "at a time; the service accepts up to 50 codes separated by comma. The errors 400 and 503 "
+                                "have the format of Error (code, shortDescription, reasons). x-twa-client-retry tells "
+                                "how the monolith retries each operation"},
+        "servers": [{"url": "http://localhost:8081/api/catalog", "description": "Local (make run-catalog)"},
+                    {"url": "http://twa-flights-catalog:8081/api/catalog", "description": "docker compose"}],
+        "paths": {
+            "/cities/{code}": {"get": {
+                "operationId": "getCity", "summary": "Get one city by its code",
+                "x-microcks-operation": fallback("URI_PARTS", "code"), "x-twa-client-retry": RETRY_POLICY,
+                "parameters": [{"name": "code", "in": "path", "required": True, "schema": {"type": "string"},
+                                "examples": code_examples}],
+                "responses": {
+                    "200": {"description": "The city", "content": json_content(
+                        CITY_REF, {city["code"]: {"value": city} for city in cities})},
+                    "404": {"description": "The city does not exist (40401)", "content": json_content(
+                        ERROR_REF, {UNKNOWN: {"value": not_found}})},
+                    "503": error("The database of the catalog is not available (50301). The client retries it")}}},
+            "/cities": {"get": {
+                "operationId": "getCities", "summary": "Get several cities by their codes",
+                "x-microcks-operation": {"dispatcher": "SCRIPT", "dispatcherRules": codes_dispatcher(cities)},
+                "x-twa-client-retry": RETRY_POLICY,
+                "parameters": [{"name": "codes", "in": "query", "required": True, "schema": {"type": "string"},
+                                "description": "Up to 50 codes separated by comma, in any case. The repeated and "
+                                               "empty ones are ignored",
+                                "examples": code_examples}],
+                "responses": {
+                    "200": {"description": "The cities that exist, in the order of the request and without "
+                                           "repeated. The unknown codes are not in the list", "content": json_content(
+                        {"type": "array", "items": CITY_REF},
+                        dict({city["code"]: {"value": [city]} for city in cities}, **{UNKNOWN: {"value": []}}))},
+                    "400": error("Without codes (40001) or with more than 50 codes (40002). Not retried"),
+                    "503": error("The database of the catalog is not available (50301). The client retries it")}}},
+        },
+        "components": {"schemas": {"City": CITY_SCHEMA, "Country": COUNTRY_SCHEMA, "Continent": CONTINENT_SCHEMA,
+                                   "Error": ERROR_SCHEMA}},
+    }
+
+
+def check_hubs(cities):
+    """The connections of the providers have to exist in the catalog, or their itineraries are discarded."""
+    codes = {city["code"] for city in cities}
+    for name, _, _, hubs, _, _ in PROVIDERS:
+        missing = sorted(set(hubs) - codes)
+        if missing:
+            raise SystemExit("The hubs %s of %s are not in the catalog" % (missing, name))
+
+
 if __name__ == "__main__":
     for name, title, carriers, hubs, response, schema in PROVIDERS:
         path = OUTPUT / ("%s-openapi.json" % name)
         path.write_text(json.dumps(contract(name, title, carriers, hubs, response, schema), indent=2) + "\n")
         print("Generated", path)
+
+    catalog = catalog_cities()
+    check_hubs(catalog)
+    path = OUTPUT / "catalog-openapi.json"
+    path.write_text(json.dumps(catalog_contract(catalog), indent=2, ensure_ascii=False) + "\n")
+    print("Generated", path, "with", len(catalog), "cities")

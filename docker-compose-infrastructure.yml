@@ -6,8 +6,50 @@ services:
     environment:
       MYSQL_DATABASE: 'flights'
       MYSQL_ROOT_PASSWORD: 'muppet'
+      CATALOG_DB_USER: 'catalog_reader'
+      # Random password in .env (ignored by git), created by ./scripts/init-env.sh
+      CATALOG_DB_PASSWORD: ${CATALOG_DB_PASSWORD:?Run ./scripts/init-env.sh to create .env}
+      # Owner of the own database of the catalog service (step 07), also in .env
+      CATALOG_COPY_DB_PASSWORD: ${CATALOG_COPY_DB_PASSWORD:?Run ./scripts/init-env.sh to add it to .env}
     ports:
       - 3320:3306
+    volumes:
+      # Read-only user of the catalog service and database catalog with its user (only when the database is created)
+      - ./docker/mysql/init:/docker-entrypoint-initdb.d:ro
+
+  # SELECT over continent, country and city for the user of the catalog, when Flyway of the monolith creates them
+  catalog-db-grants:
+    container_name: catalog-db-grants
+    image: mysql:8.0
+    environment:
+      MYSQL_HOST: flights-db
+      MYSQL_DATABASE: 'flights'
+      MYSQL_ROOT_PASSWORD: 'muppet'
+      CATALOG_DB_USER: 'catalog_reader'
+    volumes:
+      - ./docker/mysql/grants:/grants:ro
+    entrypoint: ["bash", "/grants/grant-catalog-reader.sh"]
+    restart: on-failure
+    depends_on:
+      - flights-db
+
+  # Broker of the events between the services (step 08): the catalog publishes CiudadActualizada, the monolith
+  # consumes it. Console in http://localhost:15672 (user twa, password RABBITMQ_PASSWORD of .env)
+  rabbitmq:
+    container_name: rabbitmq
+    image: rabbitmq:3.13-management
+    restart: always
+    environment:
+      RABBITMQ_DEFAULT_USER: twa
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Run ./scripts/init-env.sh to add it to .env}
+    ports:
+      - 5672:5672
+      - 15672:15672
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
 
   microcks:
     container_name: microcks

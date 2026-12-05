@@ -1,0 +1,42 @@
+# Alerts of the stack that watches the services (taken from twa-observability, without the pipelines of logs, traces
+# and batch jobs that this stack does not have). Runbooks in observability/runbooks/platform.md.
+groups:
+  - name: platform
+    rules:
+      # Dead man's switch: always firing. If its receiver stops receiving it, the chain of alerts is broken
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "Permanent alert to verify that Prometheus and Alertmanager work"
+
+      - alert: PrometheusRuleEvaluationFailures
+        expr: increase(prometheus_rule_evaluation_failures_total[5m]) > 0
+        labels:
+          severity: ticket
+          team: platform
+        annotations:
+          summary: "Prometheus cannot evaluate rules of the group {{ $labels.rule_group }}"
+          description: "The alerts of that group will not fire until it is fixed."
+          runbook_url: "https://github.com/andres-sacco/modernising-legacy-applications-with-ai/blob/final/observability/runbooks/platform.md#prometheusruleevaluationfailures"
+
+      - alert: PrometheusNotificationsFailing
+        expr: rate(prometheus_notifications_errors_total[5m]) > 0
+        for: 10m
+        labels:
+          severity: ticket
+          team: platform
+        annotations:
+          summary: "Prometheus cannot send alerts to Alertmanager"
+          runbook_url: "https://github.com/andres-sacco/modernising-legacy-applications-with-ai/blob/final/observability/runbooks/platform.md#prometheusnotificationsfailing"
+
+      - alert: AlertmanagerNotificationsFailing
+        expr: rate(alertmanager_notifications_failed_total[5m]) > 0
+        for: 10m
+        labels:
+          severity: ticket
+          team: platform
+        annotations:
+          summary: "Alertmanager cannot notify through {{ $labels.integration }}"
+          runbook_url: "https://github.com/andres-sacco/modernising-legacy-applications-with-ai/blob/final/observability/runbooks/platform.md#alertmanagernotificationsfailing"
